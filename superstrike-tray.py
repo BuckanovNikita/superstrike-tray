@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""superstrike-tray — tray icon, settings window and low-battery notifications
+for the Logitech G PRO X2 SUPERSTRIKE.
+
+Battery comes from the kernel (/sys/class/power_supply/hidpp_battery_*);
+haptics / actuation go through superstrike-hits.py (HID++ feature 0x1B0C).
+"""
+import glob
+import importlib.util
+import os
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("AppIndicator3", "0.1")
+gi.require_version("Notify", "0.7")
+from gi.repository import AppIndicator3, Gio, GLib, Gtk, Notify  # noqa: E402
+
+APP_ID = "io.github.superstrike.Tray"
+HERE = os.path.dirname(os.path.realpath(__file__))
+ICON_DIR = os.path.join(GLib.get_user_cache_dir(), "superstrike-tray", "icons")
+POLL_SECONDS = 30
+LOW_THRESHOLDS = (20, 10, 5)  # notify once each time the charge drops to these
+MODEL_MATCH = "SUPERSTRIKE"
+
+_spec = importlib.util.spec_from_file_location(
+    "superstrike_hits", os.path.join(HERE, "superstrike-hits.py"))
+hits = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(hits)
+
+
+# ---------------------------------------------------------------- battery ---
+
+def read_battery():
+    """Return {'capacity': int, 'status': str, 'online': bool} or None."""
+    for d in sorted(glob.glob("/sys/class/power_supply/hidpp_battery_*")):
+        try:
+            with open(os.path.join(d, "uevent")) as f:
+                kv = dict(line.strip().split("=", 1) for line in f if "=" in line)
+        except OSError:
+            continue
+        if MODEL_MATCH not in kv.get("POWER_SUPPLY_MODEL_NAME", "").upper():
+            continue
+        try:
+            cap = int(kv["POWER_SUPPLY_CAPACITY"])
+        except (KeyError, ValueError):
+            cap = None
+        return {"capacity": cap,
+                "status": kv.get("POWER_SUPPLY_STATUS", "Unknown"),
+                "online": kv.get("POWER_SUPPLY_ONLINE", "1") == "1"}
+    return None
+
+
+# ------------------------------------------------------------------- icon ---
+
+def icon_for(bat):
+    """Write (once) and return the icon name for this battery state."""
+    if not bat or not bat["online"] or bat["capacity"] is None:
+        name, pct, color, charging, off = "superstrike-off", 0, "#888888", False, True
+    else:
+        pct = max(0, min(100, bat["capacity"]))
+        charging = bat["status"] in ("Charging", "Full")
+        color = "#4caf50" if charging else (
+            "#e53935" if pct <= 10 else "#ffb300" if pct <= 20 else "#e8e8e8")
+        name, off = f"superstrike-{pct}{'-c' if charging else ''}", False
+    path = os.path.join(ICON_DIR, name + ".svg")
+    if not os.path.exists(path):
+        os.makedirs(ICON_DIR, exist_ok=True)
+        outline = "#888888" if off else "#e8e8e8"
+        inner_h = 50 * pct / 100.0  # body interior spans y=7..57
+        fill = "" if off else (
+            f'<rect x="0" y="{57 - inner_h:.1f}" width="64" height="{inner_h:.1f}" '
+            f'fill="{color}" clip-path="url(#b)"/>')
+        bolt = ('<path d="M35 14 L22 35 H31 L28 50 L42 28 H33 Z" fill="#ffffff" '
+                'stroke="#1b5e20" stroke-width="1.5"/>') if charging else ""
+        wheel = "" if charging else (
+            f'<line x1="32" y1="12" x2="32" y2="22" stroke="{outline}" '
+            'stroke-width="4" stroke-linecap="round"/>')
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<defs><clipPath id="b"><rect x="17" y="7" width="30" height="50" rx="13"/></clipPath></defs>
+{fill}
+<rect x="15" y="5" width="34" height="54" rx="15" fill="none" stroke="{outline}" stroke-width="4"{' stroke-dasharray="6 5"' if off else ''}/>
+{wheel}{bolt}
+</svg>
+'''
+        with open(path, "w") as f:
+            f.write(svg)
+    return name
+
+
+# ----------------------------------------------------------------- device ---
+
+_dev_lock = threading.Lock()
+
+
+def _with_device(fn):
+    with _dev_lock:
+        try:
+            dev, idx, fidx = hits.find_device()
+        except SystemExit:
+            raise RuntimeError("Mouse not found (asleep, off, or no hidraw access)")
+        try:
+            return fn(dev, idx, fidx)
+        except hits.HidppError as e:
+            raise RuntimeError(f"Mouse did not answer: {e}")
+        finally:
+            dev.close()
+
+
+def device_read():
+    def go(dev, idx, fidx):
+        out = {}
+        for btn, key in ((0, "left"), (1, "right")):
+            b = hits.read_btn(dev, idx, fidx, btn)
+            out[key] = {"actuation": hits.act_raw_to_level(b[1]),
+                        "haptics": hits.hap_raw_to_level(b[3])}
+        return out
+    return _with_device(go)
+
+
+def device_write(wanted):
+    def go(dev, idx, fidx):
+        out = {}
+        for btn, key in ((0, "left"), (1, "right")):
+            w = wanted[key]
+            b = hits.read_btn(dev, idx, fidx, btn)
+            act, hap = hits.act_level_to_raw(w["actuation"]), hits.hap_level_to_raw(w["haptics"])
+            if (b[1], b[3]) != (act, hap):
+                b = hits.set_button(dev, idx, fidx, btn, act, hap)
+            out[key] = {"actuation": hits.act_raw_to_level(b[1]),
+                        "haptics": hits.hap_raw_to_level(b[3])}
+        return out
+    return _with_device(go)
+
+
+def run_async(work, done):
+    """Run work() in a thread, then done(result, error) on the GTK main loop."""
+    def target():
+        try:
+            res, err = work(), None
+        except Exception as e:  # noqa: BLE001 - surfaced in the UI
+            res, err = None, str(e)
+        GLib.idle_add(lambda: done(res, err) and False)
+    threading.Thread(target=target, daemon=True).start()
+
+
+# ----------------------------------------------------------------- window ---
+
+class SettingsWindow(Gtk.ApplicationWindow):
+    ROWS = (("haptics", "Click haptics", hits.HAP_MIN, hits.HAP_MAX),
+            ("actuation", "Actuation point", hits.ACT_MIN, hits.ACT_MAX))
+
+    def __init__(self, app):
+        super().__init__(application=app, title="PRO X2 SUPERSTRIKE")
+        self.set_default_size(520, -1)
+        self.set_resizable(False)  # fixed size => floats on tiling compositors
+        self.set_border_width(18)
+        self.set_icon_name("input-mouse")
+        self._loading = False
+        self._apply_timer = 0
+        self.scales = {}
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.add(box)
+
+        self.battery_label = Gtk.Label(xalign=0)
+        box.pack_start(self.battery_label, False, False, 0)
+        box.pack_start(Gtk.Separator(), False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=18, row_spacing=10)
+        box.pack_start(grid, False, False, 0)
+        for col, text in ((1, "Left button"), (2, "Right button")):
+            lab = Gtk.Label()
+            lab.set_markup(f"<b>{text}</b>")
+            grid.attach(lab, col, 0, 1, 1)
+        for row, (key, text, lo, hi) in enumerate(self.ROWS, start=1):
+            grid.attach(Gtk.Label(label=f"{text}\n{lo}–{hi}", xalign=0), 0, row, 1, 1)
+            for col, side in ((1, "left"), (2, "right")):
+                s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, 1)
+                s.set_digits(0)
+                s.set_hexpand(True)
+                s.set_size_request(170, -1)
+                for v in range(lo, hi + 1):
+                    s.add_mark(v, Gtk.PositionType.BOTTOM, None)
+                s.connect("value-changed", self._on_scale, side, key)
+                grid.attach(s, col, row, 1, 1)
+                self.scales[(side, key)] = s
+
+        self.link = Gtk.CheckButton(label="Same settings for both buttons")
+        self.link.connect("toggled", self._on_link)
+        box.pack_start(self.link, False, False, 0)
+
+        bottom = Gtk.Box(spacing=10)
+        box.pack_start(bottom, False, False, 0)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        bottom.pack_start(self.status, True, True, 0)
+        reload_btn = Gtk.Button(label="Reload from mouse")
+        reload_btn.connect("clicked", lambda *_: self.reload())
+        bottom.pack_end(reload_btn, False, False, 0)
+
+        self.connect("delete-event", lambda *_: self.hide() or True)
+        self._set_sensitive(False)
+
+    def _set_sensitive(self, on):
+        for s in self.scales.values():
+            s.set_sensitive(on)
+        self.link.set_sensitive(on)
+
+    def set_battery(self, text):
+        self.battery_label.set_markup(f"<big>{GLib.markup_escape_text(text)}</big>")
+
+    def _values(self):
+        return {side: {key: int(round(self.scales[(side, key)].get_value()))
+                       for key, *_ in self.ROWS} for side in ("left", "right")}
+
+    def _show(self, vals, link=None):
+        self._loading = True
+        for (side, key), s in self.scales.items():
+            s.set_value(vals[side][key])
+        if link is not None:
+            self.link.set_active(link)
+        self._loading = False
+
+    def reload(self):
+        self.status.set_text("Reading mouse…")
+        self._set_sensitive(False)
+
+        def done(vals, err):
+            if err:
+                self.status.set_text(err)
+                return
+            self._show(vals, link=vals["left"] == vals["right"])
+            self._set_sensitive(True)
+            self.status.set_text("")
+        run_async(device_read, done)
+
+    def _on_link(self, _btn):
+        if self._loading or not self.link.get_active():
+            return
+        vals = self._values()
+        vals["right"] = dict(vals["left"])
+        self._show(vals)
+        self._schedule_apply()
+
+    def _on_scale(self, scale, side, key):
+        if self._loading:
+            return
+        v = round(scale.get_value())
+        if scale.get_value() != v:
+            scale.set_value(v)  # snap; re-enters with the rounded value
+            return
+        if self.link.get_active():
+            other = self.scales[("right" if side == "left" else "left", key)]
+            self._loading = True
+            other.set_value(v)
+            self._loading = False
+        self._schedule_apply()
+
+    def _schedule_apply(self):
+        if self._apply_timer:
+            GLib.source_remove(self._apply_timer)
+        self._apply_timer = GLib.timeout_add(250, self._apply)
+
+    def _apply(self):
+        self._apply_timer = 0
+        wanted = self._values()
+        self.status.set_text("Applying…")
+
+        def done(vals, err):
+            if err:
+                self.status.set_text(err)
+            elif vals != self._values():
+                pass  # user moved a slider meanwhile; a newer apply is pending
+            else:
+                self.status.set_text("Applied")
+        run_async(lambda: device_write(wanted), done)
+        return False
+
+
+# -------------------------------------------------------------------- app ---
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.add_main_option("hidden", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE,
+                             "Start in the tray without opening the window", None)
+        self.window = None
+        self.indicator = None
+        self.notified = None  # lowest threshold already announced
+        self.notification = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        Notify.init("SUPERSTRIKE")
+        self.indicator = AppIndicator3.Indicator.new(
+            "superstrike-tray", "input-mouse",
+            AppIndicator3.IndicatorCategory.HARDWARE)
+        os.makedirs(ICON_DIR, exist_ok=True)
+        self.indicator.set_icon_theme_path(ICON_DIR)
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+
+        menu = Gtk.Menu()
+        self.menu_battery = Gtk.MenuItem(label="Battery: …")
+        self.menu_battery.set_sensitive(False)
+        menu.append(self.menu_battery)
+        menu.append(Gtk.SeparatorMenuItem())
+        item = Gtk.MenuItem(label="Settings…")
+        item.connect("activate", lambda *_: self.show_window())
+        menu.append(item)
+        item = Gtk.MenuItem(label="Quit")
+        item.connect("activate", lambda *_: self.quit())
+        menu.append(item)
+        menu.show_all()
+        self.indicator.set_menu(menu)
+        self.indicator.set_secondary_activate_target(menu.get_children()[2])
+
+        self.hold()
+        self.poll()
+        GLib.timeout_add_seconds(POLL_SECONDS, self.poll)
+
+    def do_command_line(self, cmdline):
+        if not cmdline.get_options_dict().contains("hidden"):
+            self.show_window()
+        return 0
+
+    def show_window(self):
+        if self.window is None:
+            self.window = SettingsWindow(self)
+        self.window.set_battery(self.battery_text(read_battery()))
+        self.window.show_all()
+        self.window.present()
+        self.window.reload()
+
+    @staticmethod
+    def battery_text(bat):
+        if not bat:
+            return "Mouse not connected"
+        if bat["capacity"] is None:
+            return "Battery: unknown"
+        if not bat["online"]:
+            return f"Mouse asleep or off (last seen {bat['capacity']}%)"
+        extra = {"Charging": ", charging", "Full": ", full"}.get(bat["status"], "")
+        return f"Battery: {bat['capacity']}%{extra}"
+
+    def poll(self):
+        bat = read_battery()
+        text = self.battery_text(bat)
+        self.menu_battery.set_label(text)
+        self.indicator.set_title(f"SUPERSTRIKE — {text}")
+        self.indicator.set_icon_full(icon_for(bat), text)
+        if self.window is not None:
+            self.window.set_battery(text)
+        self.check_low(bat)
+        return True
+
+    def check_low(self, bat):
+        if not bat or bat["capacity"] is None or not bat["online"]:
+            return
+        cap = bat["capacity"]
+        if bat["status"] in ("Charging", "Full") or cap > LOW_THRESHOLDS[0]:
+            self.notified = None
+            return
+        hit = min(t for t in LOW_THRESHOLDS if cap <= t)
+        if self.notified is not None and hit >= self.notified:
+            return
+        self.notified = hit
+        critical = hit <= 10
+        n = Notify.Notification.new(
+            "Mouse battery critical" if critical else "Mouse battery low",
+            f"PRO X2 SUPERSTRIKE is at {cap}%. Plug it in soon.",
+            "battery-caution" if critical else "battery-low")
+        n.set_urgency(Notify.Urgency.CRITICAL if critical else Notify.Urgency.NORMAL)
+        try:
+            n.show()
+            self.notification = n
+        except GLib.Error as e:
+            print(f"notification failed: {e.message}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))
