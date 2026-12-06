@@ -85,6 +85,17 @@ superstrike-hits --haptics 6 --left  # left button only
   reconnect.
 - Rapid trigger is not exposed (its field in the protocol is not fully understood yet).
 
+## Credits
+
+Huge thanks to [**kazehana99k**](https://github.com/kazehana99k), who reverse-engineered
+the HITS protocol (HID++ feature `0x1B0C`) from USB captures of G HUB and wrote the
+original CLI. None of this would exist without that work. `superstrike-hits.py`,
+`PROTOCOL.md` and the udev rule are theirs, included unchanged under the MIT license.
+
+Original project:
+[Logitech-PRO-X2-SUPERSTRIKE-Linux-haptics-actuation-control-](https://github.com/kazehana99k/Logitech-PRO-X2-SUPERSTRIKE-Linux-haptics-actuation-control-)
+— if this tool is useful to you, go star it.
+
 ## Disclaimer
 
 An independent community project, not affiliated with or endorsed by Logitech.
