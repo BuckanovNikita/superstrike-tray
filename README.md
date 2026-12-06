@@ -42,7 +42,7 @@ sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-appindicator3-0.1 gir1.2-notif
 ## Install
 
 ```bash
-git clone <this repo>
+git clone https://github.com/BuckanovNikita/superstrike-tray.git
 cd superstrike-tray
 ./install.sh
 superstrike-tray --hidden   # or just log out and back in
