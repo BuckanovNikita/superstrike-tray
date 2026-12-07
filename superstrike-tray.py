@@ -3,7 +3,8 @@
 for the Logitech G PRO X2 SUPERSTRIKE.
 
 Battery comes from the kernel (/sys/class/power_supply/hidpp_battery_*);
-haptics / actuation go through superstrike-hits.py (HID++ feature 0x1B0C).
+haptics / actuation go through superstrike-hits.py (HID++ feature 0x1B0C);
+DPI switches between the onboard profile's presets (features 0x2202 / 0x8100).
 """
 import glob
 import importlib.util
@@ -24,6 +25,7 @@ ICON_DIR = os.path.join(GLib.get_user_cache_dir(), "superstrike-tray", "icons")
 POLL_SECONDS = 30
 LOW_THRESHOLDS = (20, 10, 5)  # notify once each time the charge drops to these
 MODEL_MATCH = "SUPERSTRIKE"
+FEAT_DPI, FEAT_ONBOARD = 0x2202, 0x8100  # extended adjustable DPI, onboard profiles
 
 _spec = importlib.util.spec_from_file_location(
     "superstrike_hits", os.path.join(HERE, "superstrike-hits.py"))
@@ -109,9 +111,50 @@ def _with_device(fn):
             dev.close()
 
 
+def _dpi_info(dev, idx):
+    """DPI presets of the onboard profile, or None if the mouse can't tell us.
+
+    Returns {'presets': [dpi, ...], 'index': int, 'current': dpi, 'onboard': bool}.
+    """
+    try:
+        d = dev.get_feature_index(idx, FEAT_DPI)
+        o = dev.get_feature_index(idx, FEAT_ONBOARD)
+        if not d or not o:
+            return None
+        body = dev.request(idx, d, 3, bytes([0, 0, 0]))  # getSensorDpiList
+        presets = []
+        for i in range(2, len(body) - 1, 2):
+            v = int.from_bytes(body[i:i + 2], "big")
+            if not v:
+                break
+            presets.append(v)
+        if not presets:
+            return None
+        return {"presets": presets,
+                "onboard": dev.request(idx, o, 2)[0] == 1,           # getOnboardMode
+                "index": dev.request(idx, o, 11)[0],                 # getCurrentDpiIndex
+                "current": int.from_bytes(                           # getSensorDpiParameters
+                    dev.request(idx, d, 5, bytes([0]))[1:3], "big")}
+    except hits.HidppError:
+        return None
+
+
+def device_set_dpi(index):
+    def go(dev, idx, fidx):
+        o = dev.get_feature_index(idx, FEAT_ONBOARD)
+        if not o:
+            raise RuntimeError("Mouse has no onboard profiles")
+        dev.request(idx, o, 12, bytes([index]))  # setCurrentDpiIndex
+        info = _dpi_info(dev, idx)
+        if not info:
+            raise RuntimeError("DPI changed, but reading it back failed")
+        return info
+    return _with_device(go)
+
+
 def device_read():
     def go(dev, idx, fidx):
-        out = {}
+        out = {"dpi": _dpi_info(dev, idx)}
         for btn, key in ((0, "left"), (1, "right")):
             b = hits.read_btn(dev, idx, fidx, btn)
             out[key] = {"actuation": hits.act_raw_to_level(b[1]),
@@ -192,6 +235,18 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self.link.connect("toggled", self._on_link)
         box.pack_start(self.link, False, False, 0)
 
+        box.pack_start(Gtk.Separator(), False, False, 0)
+        dpi_row = Gtk.Box(spacing=18)
+        box.pack_start(dpi_row, False, False, 0)
+        dpi_row.pack_start(Gtk.Label(label="DPI", xalign=0), False, False, 0)
+        self.dpi_box = Gtk.Box()
+        self.dpi_box.get_style_context().add_class("linked")
+        dpi_row.pack_start(self.dpi_box, False, False, 0)
+        self.dpi_note = Gtk.Label(xalign=0)
+        dpi_row.pack_start(self.dpi_note, False, False, 0)
+        self.dpi_buttons = []
+        self.dpi_presets = None
+
         bottom = Gtk.Box(spacing=10)
         box.pack_start(bottom, False, False, 0)
         self.status = Gtk.Label(xalign=0)
@@ -208,6 +263,52 @@ class SettingsWindow(Gtk.ApplicationWindow):
         for s in self.scales.values():
             s.set_sensitive(on)
         self.link.set_sensitive(on)
+        if not on:
+            self.dpi_box.set_sensitive(False)
+
+    def _show_dpi(self, info):
+        """Rebuild the preset buttons if needed and mark the active one."""
+        presets = info["presets"] if info else []
+        if presets != self.dpi_presets:
+            for b in self.dpi_buttons:
+                self.dpi_box.remove(b)
+            self.dpi_buttons, group = [], None
+            for i, dpi in enumerate(presets):
+                b = Gtk.RadioButton.new_with_label_from_widget(group, str(dpi))
+                b.set_mode(False)  # draw as a toggle button
+                b.connect("toggled", self._on_dpi, i)
+                self.dpi_box.pack_start(b, False, False, 0)
+                self.dpi_buttons.append(b)
+                group = group or b
+            self.dpi_presets = presets
+            self.dpi_box.show_all()
+        if not info:
+            self.dpi_note.set_text("not available")
+            return
+        self._loading = True
+        if info["index"] < len(self.dpi_buttons):
+            self.dpi_buttons[info["index"]].set_active(True)
+        self._loading = False
+        self.dpi_box.set_sensitive(info["onboard"])
+        if not info["onboard"]:
+            self.dpi_note.set_text(f"{info['current']} — onboard profile is off")
+        elif info["index"] >= len(presets) or presets[info["index"]] != info["current"]:
+            self.dpi_note.set_text(f"mouse reports {info['current']}")
+        else:
+            self.dpi_note.set_text("")
+
+    def _on_dpi(self, button, index):
+        if self._loading or not button.get_active():
+            return
+        self.status.set_text("Applying…")
+
+        def done(info, err):
+            if err:
+                self.status.set_text(err)
+                return
+            self._show_dpi(info)
+            self.status.set_text("Applied")
+        run_async(lambda: device_set_dpi(index), done)
 
     def set_battery(self, text):
         self.battery_label.set_markup(f"<big>{GLib.markup_escape_text(text)}</big>")
@@ -234,6 +335,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
                 return
             self._show(vals, link=vals["left"] == vals["right"])
             self._set_sensitive(True)
+            self._show_dpi(vals["dpi"])
             self.status.set_text("")
         run_async(device_read, done)
 

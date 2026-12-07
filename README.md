@@ -10,6 +10,8 @@ Tray icon, settings window and low-battery notifications for the
   mouse is off or asleep.
 - **Settings window** — sliders for click haptics (1–6) and actuation point (1–10),
   per button or linked. Changes apply as you move a slider.
+- **DPI selector** — switch between the DPI presets of the mouse's onboard profile
+  (400 / 800 / 1600 / 3200 by default).
 - **Low-battery notifications** — one each time the charge drops to 20%, 10% and 5%.
 - **Autostart** — starts hidden in the tray at login.
 - **CLI** — `superstrike-hits` for scripts and terminals.
@@ -83,6 +85,9 @@ superstrike-hits --haptics 6 --left  # left button only
   30 seconds.
 - The settings are stored on the mouse; the tray app does not re-apply them on
   reconnect.
+- DPI can only be switched between the onboard profile's presets. Setting an arbitrary
+  DPI is refused by the mouse while its onboard profile is active, and editing the
+  presets themselves is not implemented.
 - Rapid trigger is not exposed (its field in the protocol is not fully understood yet).
 
 ## Credits
