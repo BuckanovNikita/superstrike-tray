@@ -71,7 +71,7 @@ Build it with `makepkg -si` in that directory. The package installs both command
 in `/usr/bin`, the device rule in `/usr/lib/udev/rules.d`, and the settings
 launcher in the applications menu. XDG sessions start the tray hidden at login
 through `/etc/xdg/autostart/superstrike-tray.desktop`. To disable it for one
-account, copy this entry to `${XDG_CONFIG_HOME:-~/.config}/autostart/` and set
+account, copy this entry to `${XDG_CONFIG_HOME:-$HOME/.config}/autostart/` and set
 `Hidden=true` under `[Desktop Entry]`. Remove the package with
 `pacman -R superstrike-tray-git`.
 

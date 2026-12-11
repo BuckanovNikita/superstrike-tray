@@ -8,6 +8,7 @@ pkgbase = superstrike-tray-git
 	makedepends = git
 	depends = python
 	depends = python-gobject
+	depends = glib2
 	depends = gtk3
 	depends = libappindicator
 	depends = libnotify
