@@ -105,7 +105,7 @@ superstrike-hits --haptics 6 --left  # left button only
   picking a rate switches it to host mode. Nothing is written to the mouse's flash;
   the chosen rate is saved in `~/.config/superstrike-tray.json` and re-applied when the
   tray app starts or sees the mouse reconnect. "Back to onboard profile" undoes it.
-  Whether host mode survives the mouse's sleep has not been tested.
+  The tray restores the selected rate on wake or receiver reconnection.
 - Rapid trigger is not exposed (its field in the protocol is not fully understood yet).
 
 ## Credits

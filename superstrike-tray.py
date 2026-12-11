@@ -58,7 +58,7 @@ _spec.loader.exec_module(hits)
 # ---------------------------------------------------------------- battery ---
 
 def read_battery():
-    """Return {'capacity': int, 'status': str, 'online': bool} or None."""
+    """Return the battery, connection state and kernel device path, or None."""
     for d in sorted(glob.glob("/sys/class/power_supply/hidpp_battery_*")):
         try:
             with open(os.path.join(d, "uevent")) as f:
@@ -71,7 +71,7 @@ def read_battery():
             cap = int(kv["POWER_SUPPLY_CAPACITY"])
         except (KeyError, ValueError):
             cap = None
-        return {"capacity": cap,
+        return {"capacity": cap, "device": os.path.realpath(d),
                 "status": kv.get("POWER_SUPPLY_STATUS", "Unknown"),
                 "online": kv.get("POWER_SUPPLY_ONLINE", "1") == "1"}
     return None
@@ -535,7 +535,7 @@ class App(Gtk.Application):
         self.indicator = None
         self.notified = None  # lowest threshold already announced
         self.notification = None
-        self.was_online = False
+        self.online_device = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -599,10 +599,11 @@ class App(Gtk.Application):
         if self.window is not None:
             self.window.set_battery(text)
         self.check_low(bat)
-        online = bool(bat and bat["online"])
-        if online and not self.was_online:
+        # A receiver removed and reinserted between polls gets a new HID device path.
+        device = bat["device"] if bat and bat["online"] else None
+        if device and device != self.online_device:
             GLib.timeout_add_seconds(2, self.reapply_rate)  # let the link settle
-        self.was_online = online
+        self.online_device = device
         return True
 
     def reapply_rate(self):
