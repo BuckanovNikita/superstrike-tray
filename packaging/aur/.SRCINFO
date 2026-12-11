@@ -1,0 +1,24 @@
+pkgbase = superstrike-tray-git
+	pkgdesc = Tray app and CLI for the Logitech G PRO X2 SUPERSTRIKE: click haptics, actuation point, DPI and battery
+	pkgver = r5.608ce5e
+	pkgrel = 1
+	url = https://github.com/BuckanovNikita/superstrike-tray
+	arch = any
+	license = MIT
+	makedepends = git
+	depends = python
+	depends = python-gobject
+	depends = glib2
+	depends = gtk3
+	depends = libappindicator
+	depends = libnotify
+	provides = superstrike-tray
+	conflicts = superstrike-tray
+	source = superstrike-tray::git+https://github.com/BuckanovNikita/superstrike-tray.git
+	source = superstrike-tray.desktop
+	source = superstrike-tray-autostart.desktop
+	sha256sums = SKIP
+	sha256sums = eaa85647a8e9ff2cbc0162536c47a90de3e51e508ed10d91522e184ef83deb72
+	sha256sums = b276da86c1b424d05dae38850d7090f5d426df36c6ab4539d499f2d217c01a8d
+
+pkgname = superstrike-tray-git

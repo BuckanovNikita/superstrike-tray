@@ -5,9 +5,12 @@ for the Logitech G PRO X2 SUPERSTRIKE.
 Battery comes from the kernel (/sys/class/power_supply/hidpp_battery_*);
 haptics / actuation go through superstrike-hits.py (HID++ feature 0x1B0C);
 DPI switches between the onboard profile's presets (features 0x2202 / 0x8100).
+Polling rate (feature 0x8061) can only be set with the mouse in host mode, so
+the chosen rate is saved and re-applied whenever the mouse comes back.
 """
 import glob
 import importlib.util
+import json
 import os
 import sys
 import threading
@@ -26,6 +29,25 @@ POLL_SECONDS = 30
 LOW_THRESHOLDS = (20, 10, 5)  # notify once each time the charge drops to these
 MODEL_MATCH = "SUPERSTRIKE"
 FEAT_DPI, FEAT_ONBOARD = 0x2202, 0x8100  # extended adjustable DPI, onboard profiles
+FEAT_RATE = 0x8061                       # extended adjustable report rate
+RATES_HZ = (125, 250, 500, 1000, 2000, 4000, 8000)  # by HID++ rate index
+MODE_ONBOARD, MODE_HOST = 1, 2
+CONFIG = os.path.join(GLib.get_user_config_dir(), "superstrike-tray.json")
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG, "w") as f:
+        json.dump(cfg, f, indent=2)
 
 _spec = importlib.util.spec_from_file_location(
     "superstrike_hits", os.path.join(HERE, "superstrike-hits.py"))
@@ -36,7 +58,7 @@ _spec.loader.exec_module(hits)
 # ---------------------------------------------------------------- battery ---
 
 def read_battery():
-    """Return {'capacity': int, 'status': str, 'online': bool} or None."""
+    """Return the battery, connection state and kernel device path, or None."""
     for d in sorted(glob.glob("/sys/class/power_supply/hidpp_battery_*")):
         try:
             with open(os.path.join(d, "uevent")) as f:
@@ -49,7 +71,7 @@ def read_battery():
             cap = int(kv["POWER_SUPPLY_CAPACITY"])
         except (KeyError, ValueError):
             cap = None
-        return {"capacity": cap,
+        return {"capacity": cap, "device": os.path.realpath(d),
                 "status": kv.get("POWER_SUPPLY_STATUS", "Unknown"),
                 "online": kv.get("POWER_SUPPLY_ONLINE", "1") == "1"}
     return None
@@ -114,7 +136,7 @@ def _with_device(fn):
 def _dpi_info(dev, idx):
     """DPI presets of the onboard profile, or None if the mouse can't tell us.
 
-    Returns {'presets': [dpi, ...], 'index': int, 'current': dpi, 'onboard': bool}.
+    Returns {'presets': [dpi, ...], 'index': int, 'current': dpi}.
     """
     try:
         d = dev.get_feature_index(idx, FEAT_DPI)
@@ -131,12 +153,64 @@ def _dpi_info(dev, idx):
         if not presets:
             return None
         return {"presets": presets,
-                "onboard": dev.request(idx, o, 2)[0] == 1,           # getOnboardMode
                 "index": dev.request(idx, o, 11)[0],                 # getCurrentDpiIndex
                 "current": int.from_bytes(                           # getSensorDpiParameters
                     dev.request(idx, d, 5, bytes([0]))[1:3], "big")}
     except hits.HidppError:
         return None
+
+
+def _rate_info(dev, idx):
+    """Polling rate state, or None if the mouse can't tell us.
+
+    Returns {'rates': [rate index, ...], 'current': rate index, 'host': bool}.
+    """
+    try:
+        r = dev.get_feature_index(idx, FEAT_RATE)
+        o = dev.get_feature_index(idx, FEAT_ONBOARD)
+        if not r or not o:
+            return None
+        conn = bytes([0 if idx == 0xFF else 1])  # wired / wireless
+        mask = int.from_bytes(dev.request(idx, r, 1, conn)[:2], "big")  # getReportRateList
+        rates = [i for i in range(len(RATES_HZ)) if mask >> i & 1]
+        if not rates:
+            return None
+        return {"rates": rates,
+                "current": dev.request(idx, r, 2, conn)[0],              # getActualReportRate
+                "host": dev.request(idx, o, 2)[0] == MODE_HOST}          # getOnboardMode
+    except hits.HidppError:
+        return None
+
+
+def _set_rate(dev, idx, rate):
+    """rate index -> host mode + that rate; None -> back to the onboard profile."""
+    r = dev.get_feature_index(idx, FEAT_RATE)
+    o = dev.get_feature_index(idx, FEAT_ONBOARD)
+    if not r or not o:
+        raise RuntimeError("Mouse has no adjustable polling rate")
+    if rate is None:
+        dev.request(idx, o, 1, bytes([MODE_ONBOARD]))  # setOnboardMode
+    else:
+        dev.request(idx, o, 1, bytes([MODE_HOST]))
+        dev.request(idx, r, 3, bytes([rate]))          # setReportRate
+
+
+def device_set_rate(rate):
+    def go(dev, idx, fidx):
+        _set_rate(dev, idx, rate)
+        return {"rate": _rate_info(dev, idx), "dpi": _dpi_info(dev, idx)}
+    return _with_device(go)
+
+
+def device_reapply_rate(rate):
+    """Put the saved rate back if the mouse dropped it (e.g. after a power cycle)."""
+    def go(dev, idx, fidx):
+        info = _rate_info(dev, idx)
+        if info and rate in info["rates"] and (not info["host"] or info["current"] != rate):
+            _set_rate(dev, idx, rate)
+            return True
+        return False
+    return _with_device(go)
 
 
 def device_set_dpi(index):
@@ -154,7 +228,7 @@ def device_set_dpi(index):
 
 def device_read():
     def go(dev, idx, fidx):
-        out = {"dpi": _dpi_info(dev, idx)}
+        out = {"dpi": _dpi_info(dev, idx), "rate": _rate_info(dev, idx)}
         for btn, key in ((0, "left"), (1, "right")):
             b = hits.read_btn(dev, idx, fidx, btn)
             out[key] = {"actuation": hits.act_raw_to_level(b[1]),
@@ -236,16 +310,37 @@ class SettingsWindow(Gtk.ApplicationWindow):
         box.pack_start(self.link, False, False, 0)
 
         box.pack_start(Gtk.Separator(), False, False, 0)
-        dpi_row = Gtk.Box(spacing=18)
-        box.pack_start(dpi_row, False, False, 0)
-        dpi_row.pack_start(Gtk.Label(label="DPI", xalign=0), False, False, 0)
+        sensor = Gtk.Grid(column_spacing=18, row_spacing=10)
+        box.pack_start(sensor, False, False, 0)
+        sensor.attach(Gtk.Label(label="DPI", xalign=0), 0, 0, 1, 1)
         self.dpi_box = Gtk.Box()
         self.dpi_box.get_style_context().add_class("linked")
-        dpi_row.pack_start(self.dpi_box, False, False, 0)
+        sensor.attach(self.dpi_box, 1, 0, 1, 1)
         self.dpi_note = Gtk.Label(xalign=0)
-        dpi_row.pack_start(self.dpi_note, False, False, 0)
+        sensor.attach(self.dpi_note, 2, 0, 1, 1)
         self.dpi_buttons = []
         self.dpi_presets = None
+
+        sensor.attach(Gtk.Label(label="Polling rate\nHz", xalign=0), 0, 1, 1, 1)
+        self.rate_box = Gtk.Box()
+        self.rate_box.get_style_context().add_class("linked")
+        sensor.attach(self.rate_box, 1, 1, 2, 1)
+        self.rate_buttons = {}
+        self.rate_list = None
+
+        # only shown while the mouse is in host mode
+        self.host_row = Gtk.Box(spacing=10)
+        self.host_row.set_no_show_all(True)
+        box.pack_start(self.host_row, False, False, 0)
+        note = Gtk.Label(xalign=0)
+        note.set_markup("<small>Host mode: the onboard profile is paused. The rate is\n"
+                        "re-applied when the mouse reconnects.</small>")
+        note.show()
+        self.host_row.pack_start(note, True, True, 0)
+        back = Gtk.Button(label="Back to onboard profile")
+        back.connect("clicked", lambda *_: self._set_rate(None))
+        back.show()
+        self.host_row.pack_end(back, False, False, 0)
 
         bottom = Gtk.Box(spacing=10)
         box.pack_start(bottom, False, False, 0)
@@ -265,6 +360,53 @@ class SettingsWindow(Gtk.ApplicationWindow):
         self.link.set_sensitive(on)
         if not on:
             self.dpi_box.set_sensitive(False)
+            self.rate_box.set_sensitive(False)
+
+    def _show_rate(self, info):
+        """Rebuild the rate buttons if needed and mark the active one."""
+        rates = info["rates"] if info else []
+        if rates != self.rate_list:
+            for b in self.rate_buttons.values():
+                self.rate_box.remove(b)
+            self.rate_buttons, group = {}, None
+            for r in rates:
+                b = Gtk.RadioButton.new_with_label_from_widget(group, str(RATES_HZ[r]))
+                b.set_mode(False)
+                b.connect("toggled", self._on_rate, r)
+                self.rate_box.pack_start(b, False, False, 0)
+                self.rate_buttons[r] = b
+                group = group or b
+            self.rate_list = rates
+            self.rate_box.show_all()
+        self.rate_box.set_sensitive(bool(info))
+        self.host_row.set_visible(bool(info and info["host"]))
+        if info and info["current"] in self.rate_buttons:
+            self._loading = True
+            self.rate_buttons[info["current"]].set_active(True)
+            self._loading = False
+
+    def _on_rate(self, button, rate):
+        if not self._loading and button.get_active():
+            self._set_rate(rate)
+
+    def _set_rate(self, rate):
+        self.status.set_text("Applying…")
+
+        def done(res, err):
+            if err:
+                self.status.set_text(err)
+                self.reload()
+                return
+            cfg = load_config()
+            if rate is None:
+                cfg.pop("report_rate", None)
+            else:
+                cfg["report_rate"] = rate
+            save_config(cfg)
+            self._show_rate(res["rate"])
+            self._show_dpi(res["dpi"])
+            self.status.set_text("Applied")
+        run_async(lambda: device_set_rate(rate), done)
 
     def _show_dpi(self, info):
         """Rebuild the preset buttons if needed and mark the active one."""
@@ -289,10 +431,8 @@ class SettingsWindow(Gtk.ApplicationWindow):
         if info["index"] < len(self.dpi_buttons):
             self.dpi_buttons[info["index"]].set_active(True)
         self._loading = False
-        self.dpi_box.set_sensitive(info["onboard"])
-        if not info["onboard"]:
-            self.dpi_note.set_text(f"{info['current']} — onboard profile is off")
-        elif info["index"] >= len(presets) or presets[info["index"]] != info["current"]:
+        self.dpi_box.set_sensitive(True)
+        if info["index"] >= len(presets) or presets[info["index"]] != info["current"]:
             self.dpi_note.set_text(f"mouse reports {info['current']}")
         else:
             self.dpi_note.set_text("")
@@ -336,6 +476,7 @@ class SettingsWindow(Gtk.ApplicationWindow):
             self._show(vals, link=vals["left"] == vals["right"])
             self._set_sensitive(True)
             self._show_dpi(vals["dpi"])
+            self._show_rate(vals["rate"])
             self.status.set_text("")
         run_async(device_read, done)
 
@@ -394,6 +535,7 @@ class App(Gtk.Application):
         self.indicator = None
         self.notified = None  # lowest threshold already announced
         self.notification = None
+        self.online_device = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -457,7 +599,22 @@ class App(Gtk.Application):
         if self.window is not None:
             self.window.set_battery(text)
         self.check_low(bat)
+        # A receiver removed and reinserted between polls gets a new HID device path.
+        device = bat["device"] if bat and bat["online"] else None
+        if device and device != self.online_device:
+            GLib.timeout_add_seconds(2, self.reapply_rate)  # let the link settle
+        self.online_device = device
         return True
+
+    def reapply_rate(self):
+        """Mouse just (re)appeared: restore the saved host-mode polling rate."""
+        rate = load_config().get("report_rate")
+        if isinstance(rate, int):
+            def done(changed, err):
+                if changed and self.window is not None and self.window.get_visible():
+                    self.window.reload()
+            run_async(lambda: device_reapply_rate(rate), done)
+        return False
 
     def check_low(self, bat):
         if not bat or bat["capacity"] is None or not bat["online"]:

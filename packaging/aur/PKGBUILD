@@ -1,0 +1,48 @@
+# Maintainer: Buckanov Nikita <https://github.com/BuckanovNikita>
+
+pkgname=superstrike-tray-git
+pkgver=r5.608ce5e
+pkgrel=1
+pkgdesc="Tray app and CLI for the Logitech G PRO X2 SUPERSTRIKE: click haptics, actuation point, DPI and battery"
+arch=('any')
+url="https://github.com/BuckanovNikita/superstrike-tray"
+license=('MIT')
+depends=('python' 'python-gobject' 'glib2' 'gtk3' 'libappindicator' 'libnotify')
+makedepends=('git')
+provides=("${pkgname%-git}")
+conflicts=("${pkgname%-git}")
+source=("${pkgname%-git}::git+${url}.git"
+        'superstrike-tray.desktop'
+        'superstrike-tray-autostart.desktop')
+sha256sums=('SKIP'
+            'eaa85647a8e9ff2cbc0162536c47a90de3e51e508ed10d91522e184ef83deb72'
+            'b276da86c1b424d05dae38850d7090f5d426df36c6ab4539d499f2d217c01a8d')
+
+pkgver() {
+  cd "${pkgname%-git}"
+  # Use the latest tag once there is one, otherwise the commit count.
+  if git describe --long --tags --abbrev=7 >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+package() {
+  cd "${pkgname%-git}"
+  local lib="$pkgdir/usr/lib/${pkgname%-git}"
+
+  # The tray loads superstrike-hits.py from its own directory, so keep them together.
+  install -Dm755 superstrike-tray.py superstrike-hits.py -t "$lib"
+  install -d "$pkgdir/usr/bin"
+  ln -s "/usr/lib/${pkgname%-git}/superstrike-tray.py" "$pkgdir/usr/bin/superstrike-tray"
+  ln -s "/usr/lib/${pkgname%-git}/superstrike-hits.py" "$pkgdir/usr/bin/superstrike-hits"
+
+  install -Dm644 42-logitech-superstrike.rules -t "$pkgdir/usr/lib/udev/rules.d"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 README.md PROTOCOL.md -t "$pkgdir/usr/share/doc/$pkgname"
+
+  install -Dm644 "$srcdir/superstrike-tray.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 "$srcdir/superstrike-tray-autostart.desktop" \
+    "$pkgdir/etc/xdg/autostart/superstrike-tray.desktop"
+}

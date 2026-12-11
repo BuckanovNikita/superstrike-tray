@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SUPERSTRIKE Tray
+Comment=Click haptics, actuation point and battery for the PRO X2 SUPERSTRIKE
+Exec=superstrike-tray --hidden
+Icon=input-mouse
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=false
